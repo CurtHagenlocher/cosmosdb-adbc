@@ -14,9 +14,40 @@
 use std::sync::Arc;
 
 use azure_core::credentials::Secret;
-use azure_data_cosmos::{CosmosClient, QueryOptions};
+use azure_core::{error::ErrorKind, http::StatusCode};
+use azure_data_cosmos::{CosmosClient, PartitionKey, PartitionKeyValue, QueryOptions};
 use futures::TryStreamExt;
 use serde_json::Value;
+
+/// Classification of a failed create during non-atomic bulk ingestion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreateDocumentsErrorKind {
+    Conflict,
+    NotFound,
+    InvalidDocument,
+    Other,
+}
+
+/// A bulk-create failure. Documents before `failed_row` were committed.
+#[derive(Debug)]
+pub struct CreateDocumentsError {
+    pub kind: CreateDocumentsErrorKind,
+    pub rows_created: usize,
+    pub failed_row: usize,
+    pub message: String,
+}
+
+impl std::fmt::Display for CreateDocumentsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "bulk create failed at row {} after creating {} row(s): {}",
+            self.failed_row, self.rows_created, self.message
+        )
+    }
+}
+
+impl std::error::Error for CreateDocumentsError {}
 
 /// How to authenticate to the Cosmos account. The Entra variants are the modern-auth paths the
 /// ODBC driver lacks; account key / connection string match the ODBC driver's capability.
@@ -156,5 +187,128 @@ impl CosmosClientHandle {
             .try_collect()
             .await?;
         Ok(items)
+    }
+
+    /// Create documents one at a time, preserving create/conflict semantics.
+    ///
+    /// This is intentionally non-atomic. If a request fails, all preceding documents have
+    /// already been committed and the returned error reports the successful prefix.
+    pub async fn create_documents(
+        &self,
+        database: &str,
+        container: &str,
+        documents: &[Value],
+    ) -> Result<usize, CreateDocumentsError> {
+        let container_client = self
+            .client
+            .database_client(database)
+            .container_client(container);
+        let properties = container_client
+            .read(None)
+            .await
+            .map_err(|error| create_error(error, 0, 0))?
+            .into_model()
+            .map_err(|error| create_error(error, 0, 0))?;
+
+        for (row, document) in documents.iter().enumerate() {
+            let partition_key = document_partition_key(document, &properties.partition_key.paths)
+                .map_err(|message| CreateDocumentsError {
+                kind: CreateDocumentsErrorKind::InvalidDocument,
+                rows_created: row,
+                failed_row: row,
+                message,
+            })?;
+            container_client
+                .create_item(partition_key, document, None)
+                .await
+                .map_err(|error| create_error(error, row, row))?;
+        }
+
+        Ok(documents.len())
+    }
+}
+
+fn create_error(
+    error: azure_core::Error,
+    rows_created: usize,
+    failed_row: usize,
+) -> CreateDocumentsError {
+    let kind = match error.kind() {
+        ErrorKind::HttpResponse {
+            status: StatusCode::Conflict,
+            ..
+        } => CreateDocumentsErrorKind::Conflict,
+        ErrorKind::HttpResponse {
+            status: StatusCode::NotFound,
+            ..
+        } => CreateDocumentsErrorKind::NotFound,
+        _ => CreateDocumentsErrorKind::Other,
+    };
+    CreateDocumentsError {
+        kind,
+        rows_created,
+        failed_row,
+        message: error.to_string(),
+    }
+}
+
+fn document_partition_key(document: &Value, paths: &[String]) -> Result<PartitionKey, String> {
+    let values = paths
+        .iter()
+        .map(|path| {
+            let value = document.pointer(path).unwrap_or(&Value::Null);
+            match value {
+                Value::Null => Ok(PartitionKey::NULL),
+                Value::String(value) => Ok(PartitionKeyValue::from(value.clone())),
+                Value::Number(value) => {
+                    if let Some(value) = value.as_i64() {
+                        Ok(PartitionKeyValue::from(value))
+                    } else if let Some(value) = value.as_u64() {
+                        Ok(PartitionKeyValue::from(value))
+                    } else if let Some(value) = value.as_f64() {
+                        Ok(PartitionKeyValue::from(value))
+                    } else {
+                        Err(format!(
+                            "partition-key path '{path}' is not a finite number"
+                        ))
+                    }
+                }
+                _ => Err(format!(
+                    "partition-key path '{path}' must contain a string, number, or null"
+                )),
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    match values.as_slice() {
+        [a] => Ok(PartitionKey::from(a.clone())),
+        [a, b] => Ok(PartitionKey::from((a.clone(), b.clone()))),
+        [a, b, c] => Ok(PartitionKey::from((a.clone(), b.clone(), c.clone()))),
+        _ => Err(format!(
+            "container has {} partition-key paths; expected 1 to 3",
+            values.len()
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::document_partition_key;
+    use serde_json::json;
+
+    #[test]
+    fn extracts_nested_and_hierarchical_partition_keys() {
+        let document = json!({"tenant": {"id": "a"}, "region": 3});
+        document_partition_key(
+            &document,
+            &["/tenant/id".to_string(), "/region".to_string()],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn rejects_non_scalar_partition_keys() {
+        let error = document_partition_key(&json!({"pk": true}), &["/pk".to_string()]).unwrap_err();
+        assert!(error.contains("string, number, or null"));
     }
 }

@@ -8,11 +8,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use adbc_core::error::Result;
-use adbc_core::options::{OptionStatement, OptionValue};
+use adbc_core::options::{IngestMode, OptionStatement, OptionValue};
 use adbc_core::{Optionable, PartitionedResult, Statement};
 use arrow_array::{RecordBatch, RecordBatchReader};
 use arrow_schema::{Schema, TimeUnit};
-use cosmos_client::CosmosClientHandle;
+use cosmos_client::{CosmosClientHandle, CreateDocumentsError, CreateDocumentsErrorKind};
+use driverbase::bulk_ingest::BulkIngestState;
 use driverbase::error::ErrorHelper as _;
 
 use crate::batch_reader::{SingleBatchReader, VecBatchReader};
@@ -70,6 +71,8 @@ pub struct CosmosStatement {
     /// Shared container-schema cache for the `datafusion` dialect (owned by the connection).
     schema_cache: Arc<cosmos_datafusion::SchemaCache>,
     query: Option<String>,
+    ingest: BulkIngestState<ErrorHelper>,
+    bound: Option<Box<dyn RecordBatchReader + Send>>,
 }
 
 impl CosmosStatement {
@@ -99,7 +102,71 @@ impl CosmosStatement {
             pushdown_sort: true,
             pushdown_multi_sort: false,
             query: None,
+            ingest: BulkIngestState::new(),
+            bound: None,
         }
+    }
+
+    fn batch_documents(batch: &RecordBatch) -> Result<Vec<serde_json::Value>> {
+        let mut output = Vec::new();
+        {
+            let mut writer = arrow_json::WriterBuilder::new()
+                .with_explicit_nulls(true)
+                .build::<_, arrow_json::writer::LineDelimited>(&mut output);
+            writer.write(batch).map_err(|error| {
+                ErrorHelper::invalid_data()
+                    .message(error.to_string())
+                    .to_adbc()
+            })?;
+            writer.finish().map_err(|error| {
+                ErrorHelper::invalid_data()
+                    .message(error.to_string())
+                    .to_adbc()
+            })?;
+        }
+        output
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| {
+                serde_json::from_slice(line).map_err(|error| {
+                    ErrorHelper::invalid_data()
+                        .message(error.to_string())
+                        .to_adbc()
+                })
+            })
+            .collect()
+    }
+
+    fn partial_ingest_error(
+        mut error: adbc_core::error::Error,
+        rows_affected: usize,
+        failed_row: usize,
+    ) -> adbc_core::error::Error {
+        error.details = Some(vec![
+            (
+                options::ROWS_AFFECTED_DETAIL.to_string(),
+                rows_affected.to_string().into_bytes(),
+            ),
+            (
+                options::FAILED_ROW_DETAIL.to_string(),
+                failed_row.to_string().into_bytes(),
+            ),
+        ]);
+        error
+    }
+
+    fn ingest_error(error: CreateDocumentsError, prior_rows: usize) -> adbc_core::error::Error {
+        let total_rows = prior_rows + error.rows_created;
+        let failed_row = prior_rows + error.failed_row;
+        let adbc_error = match error.kind {
+            CreateDocumentsErrorKind::Conflict => ErrorHelper::already_exists(),
+            CreateDocumentsErrorKind::NotFound => ErrorHelper::not_found(),
+            CreateDocumentsErrorKind::InvalidDocument => ErrorHelper::invalid_data(),
+            CreateDocumentsErrorKind::Other => ErrorHelper::io(),
+        }
+        .message(error.to_string())
+        .to_adbc();
+        Self::partial_ingest_error(adbc_error, total_rows, failed_row)
     }
 
     /// The `datafusion`-dialect pushdown configuration from the parsed toggles.
@@ -180,7 +247,9 @@ fn parse_number_inference(value: &str) -> Result<bool> {
 /// `precision,scale` (e.g. `38,9`); precision 1..=38, scale 0..=precision.
 fn parse_decimal(value: &str) -> Result<(u8, i8)> {
     let (p, s) = value.split_once(',').ok_or_else(|| {
-        opt_err(format_args!("invalid decimal '{value}' (expected 'precision,scale')"))
+        opt_err(format_args!(
+            "invalid decimal '{value}' (expected 'precision,scale')"
+        ))
     })?;
     let precision: u8 = p
         .trim()
@@ -217,13 +286,19 @@ fn parse_bool_onoff(key: &str, value: &str) -> Result<bool> {
     match value {
         "on" | "true" => Ok(true),
         "off" | "false" => Ok(false),
-        other => Err(opt_err(format_args!("invalid {key} '{other}' (expected 'on' or 'off')"))),
+        other => Err(opt_err(format_args!(
+            "invalid {key} '{other}' (expected 'on' or 'off')"
+        ))),
     }
 }
 
 /// Render a boolean toggle back as its canonical `on`/`off` string for `get_option`.
 fn onoff(value: bool) -> String {
-    if value { "on".to_string() } else { "off".to_string() }
+    if value {
+        "on".to_string()
+    } else {
+        "off".to_string()
+    }
 }
 
 /// Parse `name:s,other:ms` into field → epoch unit.
@@ -231,7 +306,9 @@ fn parse_epoch_fields(value: &str) -> Result<HashMap<String, TimeUnit>> {
     let mut map = HashMap::new();
     for entry in value.split(',').map(str::trim).filter(|e| !e.is_empty()) {
         let (name, unit) = entry.split_once(':').ok_or_else(|| {
-            opt_err(format_args!("invalid epoch field '{entry}' (expected 'name:s' or 'name:ms')"))
+            opt_err(format_args!(
+                "invalid epoch field '{entry}' (expected 'name:s' or 'name:ms')"
+            ))
         })?;
         let unit = match unit.trim() {
             "s" => TimeUnit::Second,
@@ -248,14 +325,14 @@ fn parse_epoch_fields(value: &str) -> Result<HashMap<String, TimeUnit>> {
 }
 
 impl Statement for CosmosStatement {
-    fn bind(&mut self, _batch: RecordBatch) -> Result<()> {
-        Err(ErrorHelper::not_implemented().message("bind").to_adbc())
+    fn bind(&mut self, batch: RecordBatch) -> Result<()> {
+        self.bound = Some(Box::new(SingleBatchReader::new(batch)));
+        Ok(())
     }
 
-    fn bind_stream(&mut self, _reader: Box<dyn RecordBatchReader + Send>) -> Result<()> {
-        Err(ErrorHelper::not_implemented()
-            .message("bind_stream")
-            .to_adbc())
+    fn bind_stream(&mut self, reader: Box<dyn RecordBatchReader + Send>) -> Result<()> {
+        self.bound = Some(reader);
+        Ok(())
     }
 
     fn execute(&mut self) -> Result<Box<dyn RecordBatchReader + Send>> {
@@ -281,14 +358,22 @@ impl Statement for CosmosStatement {
                 let docs = self
                     .runtime
                     .block_on(self.client.query_documents(database, container, query))
-                    .map_err(|e| ErrorHelper::internal("query").message(e.to_string()).to_adbc())?;
+                    .map_err(|e| {
+                        ErrorHelper::internal("query")
+                            .message(e.to_string())
+                            .to_adbc()
+                    })?;
 
                 let batch = match self.output {
                     OutputMode::Json => output::build_json_batch(&docs)?,
                     OutputMode::Struct => {
                         // Default sample size mirrors a "read the first page" heuristic.
                         let sample = self.sample_size.unwrap_or(1000).max(1) as usize;
-                        crate::inference::build_struct_batch(&docs, sample, &self.inference_options())?
+                        crate::inference::build_struct_batch(
+                            &docs,
+                            sample,
+                            &self.inference_options(),
+                        )?
                     }
                     OutputMode::Variant => output::build_variant_batch(&docs)?,
                 };
@@ -311,8 +396,10 @@ impl Statement for CosmosStatement {
 
                     let ctx = SessionContext::new();
                     cosmos_datafusion::install_pushdown(&ctx, pushdown);
-                    cosmos_datafusion::register_cosmos_schema(&ctx, client, database, sample, cache)
-                        .map_err(|e| df_error("register schema", e))?;
+                    cosmos_datafusion::register_cosmos_schema(
+                        &ctx, client, database, sample, cache,
+                    )
+                    .map_err(|e| df_error("register schema", e))?;
                     let df = ctx.sql(&sql).await.map_err(|e| df_error("plan sql", e))?;
                     let schema: arrow_schema::SchemaRef =
                         std::sync::Arc::new(df.schema().as_arrow().clone());
@@ -326,9 +413,74 @@ impl Statement for CosmosStatement {
     }
 
     fn execute_update(&mut self) -> Result<Option<i64>> {
-        Err(ErrorHelper::not_implemented()
-            .message("execute_update")
-            .to_adbc())
+        if !self.ingest.is_set() {
+            return Err(ErrorHelper::not_implemented()
+                .message("execute_update currently supports bulk ingestion only")
+                .to_adbc());
+        }
+        if self.ingest.mode != IngestMode::Append {
+            return Err(ErrorHelper::not_implemented()
+                .format(format_args!(
+                    "bulk ingest mode {:?} is unsupported; Cosmos containers must already exist and only append is non-destructive",
+                    self.ingest.mode
+                ))
+                .to_adbc());
+        }
+        if self.ingest.schema.is_some() {
+            return Err(ErrorHelper::not_implemented()
+                .message("adbc.ingest.target_db_schema is unsupported for Cosmos bulk ingestion")
+                .to_adbc());
+        }
+
+        let database = self
+            .ingest
+            .catalog
+            .as_deref()
+            .or(self.database.as_deref())
+            .ok_or_else(|| {
+                ErrorHelper::invalid_state()
+                    .message("bulk ingestion requires a target catalog or current database")
+                    .to_adbc()
+            })?
+            .to_string();
+        let container = self.ingest.table.clone().ok_or_else(|| {
+            ErrorHelper::invalid_state()
+                .message("bulk ingestion requires adbc.ingest.target_table")
+                .to_adbc()
+        })?;
+        let mut reader = self.bound.take().ok_or_else(|| {
+            ErrorHelper::invalid_state()
+                .message("bulk ingestion requires a bound batch or stream")
+                .to_adbc()
+        })?;
+
+        let mut rows_created = 0usize;
+        for batch in reader.by_ref() {
+            let batch = batch.map_err(|error| {
+                let error = ErrorHelper::invalid_data()
+                    .format(format_args!(
+                        "bound stream failed after {rows_created} row(s): {error}"
+                    ))
+                    .to_adbc();
+                Self::partial_ingest_error(error, rows_created, rows_created)
+            })?;
+            let documents = Self::batch_documents(&batch)
+                .map_err(|error| Self::partial_ingest_error(error, rows_created, rows_created))?;
+            match self.runtime.block_on(
+                self.client
+                    .create_documents(&database, &container, &documents),
+            ) {
+                Ok(count) => rows_created += count,
+                Err(error) => return Err(Self::ingest_error(error, rows_created)),
+            }
+        }
+
+        let rows_created = i64::try_from(rows_created).map_err(|_| {
+            ErrorHelper::invalid_data()
+                .message("bulk ingest row count exceeds i64")
+                .to_adbc()
+        })?;
+        Ok(Some(rows_created))
     }
 
     fn execute_schema(&mut self) -> Result<Schema> {
@@ -355,6 +507,7 @@ impl Statement for CosmosStatement {
     }
 
     fn set_sql_query(&mut self, query: impl AsRef<str>) -> Result<()> {
+        self.ingest.clear();
         self.query = Some(query.as_ref().to_string());
         Ok(())
     }
@@ -374,10 +527,19 @@ impl Optionable for CosmosStatement {
     type Option = OptionStatement;
 
     fn set_option(&mut self, key: Self::Option, value: OptionValue) -> Result<()> {
+        if self
+            .ingest
+            .set_option(&key, &value)
+            .map_err(|error| error.to_adbc())?
+        {
+            self.query = None;
+            return Ok(());
+        }
         match &key {
             OptionStatement::Other(k) => match k.as_str() {
                 options::DIALECT => {
-                    self.dialect = parse_dialect(&options::require_string(options::DIALECT, value)?)?;
+                    self.dialect =
+                        parse_dialect(&options::require_string(options::DIALECT, value)?)?;
                 }
                 options::OUTPUT => {
                     self.output = parse_output(&options::require_string(options::OUTPUT, value)?)?;
@@ -409,8 +571,10 @@ impl Optionable for CosmosStatement {
                     )?;
                 }
                 options::EPOCH_FIELDS => {
-                    self.epoch_fields =
-                        parse_epoch_fields(&options::require_string(options::EPOCH_FIELDS, value)?)?;
+                    self.epoch_fields = parse_epoch_fields(&options::require_string(
+                        options::EPOCH_FIELDS,
+                        value,
+                    )?)?;
                 }
                 options::HETEROGENEOUS => {
                     self.heterogeneous = parse_heterogeneous(&options::require_string(
@@ -451,6 +615,22 @@ impl Optionable for CosmosStatement {
 
     fn get_option_string(&self, key: Self::Option) -> Result<String> {
         match &key {
+            OptionStatement::IngestMode => Ok(String::from(self.ingest.mode)),
+            OptionStatement::TargetTable => self
+                .ingest
+                .table
+                .clone()
+                .ok_or_else(|| ErrorHelper::get_unknown_option(&key).to_adbc()),
+            OptionStatement::TargetCatalog => self
+                .ingest
+                .catalog
+                .clone()
+                .ok_or_else(|| ErrorHelper::get_unknown_option(&key).to_adbc()),
+            OptionStatement::TargetDbSchema => self
+                .ingest
+                .schema
+                .clone()
+                .ok_or_else(|| ErrorHelper::get_unknown_option(&key).to_adbc()),
             OptionStatement::Other(k) => match k.as_str() {
                 options::DIALECT => Ok(match self.dialect {
                     Dialect::Native => "native".to_string(),
@@ -490,5 +670,61 @@ impl Optionable for CosmosStatement {
 
     fn get_option_double(&self, key: Self::Option) -> Result<f64> {
         Err(ErrorHelper::get_unknown_option(&key).to_adbc())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use adbc_core::error::Status;
+    use arrow_array::{Int64Array, RecordBatch, StringArray};
+    use cosmos_client::{CreateDocumentsError, CreateDocumentsErrorKind};
+
+    use super::CosmosStatement;
+    use crate::options;
+
+    #[test]
+    fn bound_batch_serializes_one_document_per_row() {
+        let batch = RecordBatch::try_from_iter([
+            ("id", Arc::new(StringArray::from(vec!["a", "b"])) as _),
+            ("value", Arc::new(Int64Array::from(vec![1, 2])) as _),
+            (
+                "nullable",
+                Arc::new(StringArray::from(vec![Some("x"), None])) as _,
+            ),
+        ])
+        .unwrap();
+
+        assert_eq!(
+            CosmosStatement::batch_documents(&batch).unwrap(),
+            vec![
+                serde_json::json!({"id": "a", "value": 1, "nullable": "x"}),
+                serde_json::json!({"id": "b", "value": 2, "nullable": null}),
+            ]
+        );
+    }
+
+    #[test]
+    fn conflict_reports_committed_prefix_and_failed_row() {
+        let error = CosmosStatement::ingest_error(
+            CreateDocumentsError {
+                kind: CreateDocumentsErrorKind::Conflict,
+                rows_created: 2,
+                failed_row: 2,
+                message: "conflict".to_string(),
+            },
+            3,
+        );
+
+        assert_eq!(error.status, Status::AlreadyExists);
+        let details = error.details.unwrap();
+        assert_eq!(
+            details,
+            vec![
+                (options::ROWS_AFFECTED_DETAIL.to_string(), b"5".to_vec()),
+                (options::FAILED_ROW_DETAIL.to_string(), b"5".to_vec()),
+            ]
+        );
     }
 }

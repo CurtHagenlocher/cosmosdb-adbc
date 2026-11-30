@@ -58,6 +58,10 @@ pub const PUSHDOWN_SORT: &str = "adbc.cosmos.pushdown.sort";
 /// Also push a **multi**-column `ORDER BY` (`datafusion` dialect): `off` (default) | `on`. Needs a
 /// Cosmos composite index in production; the analog of ODBC `EnableSortPassdownForMultipleColumns`.
 pub const PUSHDOWN_MULTI_SORT: &str = "adbc.cosmos.pushdown.multi_sort";
+/// Successful rows committed before a non-atomic bulk-ingest failure.
+pub const ROWS_AFFECTED_DETAIL: &str = "adbc.cosmos.rows_affected";
+/// Zero-based input row at which a non-atomic bulk ingest failed.
+pub const FAILED_ROW_DETAIL: &str = "adbc.cosmos.failed_row";
 
 /// Extract a string option value, or error if the caller passed a non-string.
 pub(crate) fn require_string(key: &str, value: OptionValue) -> Result<String> {

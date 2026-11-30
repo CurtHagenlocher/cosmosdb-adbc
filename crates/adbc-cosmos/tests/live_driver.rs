@@ -5,17 +5,24 @@
 //!   cargo run  -p cosmos-client --example seed
 //!   cargo test -p adbc-cosmos  --test live_driver -- --ignored
 
-use adbc_core::options::{ObjectDepth, OptionDatabase, OptionStatement, OptionValue};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use adbc_core::error::Status;
+use adbc_core::options::{IngestMode, ObjectDepth, OptionDatabase, OptionStatement, OptionValue};
 use adbc_core::{Connection, Database, Driver, Optionable, Statement};
 use adbc_cosmos::CosmosDriver;
-use arrow_array::Array;
+use arrow_array::{Array, RecordBatch, StringArray};
 
 /// Public, well-known key for the local Cosmos DB emulator (not a secret).
 const EMULATOR_KEY: &str =
     "C2y6yDjf5/R+ob0N8A7Cgv30VRDJIWEHLM+4QDU5DE2nQ9nDuVTqobD4b8mGGyPMbIZnqyMsEcaGQy67XIw/Jw==";
 
 fn other(key: &str, value: &str) -> (OptionDatabase, OptionValue) {
-    (OptionDatabase::Other(key.into()), OptionValue::String(value.into()))
+    (
+        OptionDatabase::Other(key.into()),
+        OptionValue::String(value.into()),
+    )
 }
 
 #[test]
@@ -54,7 +61,10 @@ fn native_json_query_returns_arrow_json() {
     let field = schema.field(0);
     assert_eq!(field.name(), "document");
     assert_eq!(
-        field.metadata().get("ARROW:extension:name").map(String::as_str),
+        field
+            .metadata()
+            .get("ARROW:extension:name")
+            .map(String::as_str),
         Some("arrow.json"),
     );
 
@@ -101,7 +111,10 @@ fn native_struct_query_infers_schema() {
     let schema = reader.schema();
     let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
     for expected in ["id", "pk", "mergeOrder", "name", "nested", "tags"] {
-        assert!(names.contains(&expected), "inferred schema missing '{expected}' (got {names:?})");
+        assert!(
+            names.contains(&expected),
+            "inferred schema missing '{expected}' (got {names:?})"
+        );
     }
 
     let rows: usize = reader.map(|b| b.expect("batch").num_rows()).sum();
@@ -143,8 +156,14 @@ fn datafusion_dialect_joins_across_containers() {
     let reader = stmt.execute().expect("execute");
     let schema = reader.schema();
     let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
-    assert!(names.contains(&"item_name"), "missing item_name (got {names:?})");
-    assert!(names.contains(&"category"), "missing category (got {names:?})");
+    assert!(
+        names.contains(&"item_name"),
+        "missing item_name (got {names:?})"
+    );
+    assert!(
+        names.contains(&"category"),
+        "missing category (got {names:?})"
+    );
 
     let rows: usize = reader.map(|b| b.expect("batch").num_rows()).sum();
     assert_eq!(rows, 50, "each item should join exactly one category");
@@ -185,7 +204,10 @@ fn datafusion_dialect_pushes_filter_into_cosmos() {
     let reader = stmt.execute().expect("execute");
     let schema = reader.schema();
     let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
-    assert!(names.contains(&"mergeOrder"), "missing mergeOrder (got {names:?})");
+    assert!(
+        names.contains(&"mergeOrder"),
+        "missing mergeOrder (got {names:?})"
+    );
 
     let batches: Vec<_> = reader.map(|b| b.expect("batch")).collect();
     let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
@@ -194,14 +216,21 @@ fn datafusion_dialect_pushes_filter_into_cosmos() {
     // Every returned row must actually satisfy the predicate (guards against a dropped
     // filter silently returning the whole container).
     for batch in &batches {
-        let idx = batch.schema().index_of("mergeOrder").expect("mergeOrder column");
+        let idx = batch
+            .schema()
+            .index_of("mergeOrder")
+            .expect("mergeOrder column");
         let col = batch
             .column(idx)
             .as_any()
             .downcast_ref::<arrow_array::Int64Array>()
             .expect("mergeOrder is Int64");
         for r in 0..col.len() {
-            assert!(col.value(r) > 25, "row leaked past the pushed filter: {}", col.value(r));
+            assert!(
+                col.value(r) > 25,
+                "row leaked past the pushed filter: {}",
+                col.value(r)
+            );
         }
     }
 }
@@ -222,7 +251,11 @@ fn datafusion_dialect_folds_count_and_avg() {
         )
         .expect("set dialect");
         stmt.set_sql_query(sql).expect("set query");
-        let batches: Vec<_> = stmt.execute().expect("execute").map(|b| b.expect("batch")).collect();
+        let batches: Vec<_> = stmt
+            .execute()
+            .expect("execute")
+            .map(|b| b.expect("batch"))
+            .collect();
         let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
         assert_eq!(rows, 1, "a bare aggregate returns exactly one row");
         batches[0]
@@ -236,7 +269,10 @@ fn datafusion_dialect_folds_count_and_avg() {
     let mut conn = open_connection();
     assert_eq!(scalar_i64(&mut conn, "SELECT COUNT(*) FROM items"), 50);
     assert_eq!(
-        scalar_i64(&mut conn, r#"SELECT COUNT(*) FROM items WHERE "mergeOrder" > 25"#),
+        scalar_i64(
+            &mut conn,
+            r#"SELECT COUNT(*) FROM items WHERE "mergeOrder" > 25"#
+        ),
         25,
     );
 
@@ -252,15 +288,23 @@ fn datafusion_dialect_folds_count_and_avg() {
         OptionValue::String("on".into()),
     )
     .expect("set pushdown.avg=on");
-    stmt.set_sql_query(r#"SELECT AVG("mergeOrder") FROM items"#).expect("set query");
-    let batches: Vec<_> = stmt.execute().expect("execute").map(|b| b.expect("batch")).collect();
+    stmt.set_sql_query(r#"SELECT AVG("mergeOrder") FROM items"#)
+        .expect("set query");
+    let batches: Vec<_> = stmt
+        .execute()
+        .expect("execute")
+        .map(|b| b.expect("batch"))
+        .collect();
     let avg = batches[0]
         .column(0)
         .as_any()
         .downcast_ref::<Float64Array>()
         .expect("Float64 avg")
         .value(0);
-    assert!((avg - 25.5).abs() < 1e-9, "AVG(mergeOrder) should be 25.5, got {avg}");
+    assert!(
+        (avg - 25.5).abs() < 1e-9,
+        "AVG(mergeOrder) should be 25.5, got {avg}"
+    );
 }
 
 #[test]
@@ -288,7 +332,10 @@ fn datafusion_dialect_pushes_order_by() {
         let mut out = Vec::new();
         for batch in stmt.execute().expect("execute") {
             let batch = batch.expect("batch");
-            let idx = batch.schema().index_of("mergeOrder").expect("mergeOrder column");
+            let idx = batch
+                .schema()
+                .index_of("mergeOrder")
+                .expect("mergeOrder column");
             let col = batch
                 .column(idx)
                 .as_any()
@@ -309,7 +356,11 @@ fn datafusion_dialect_pushes_order_by() {
         r#"SELECT "mergeOrder" FROM items ORDER BY "mergeOrder" ASC NULLS FIRST LIMIT 5"#,
         false,
     );
-    assert_eq!(asc, vec![1, 2, 3, 4, 5], "ascending pushed sort must be ordered");
+    assert_eq!(
+        asc,
+        vec![1, 2, 3, 4, 5],
+        "ascending pushed sort must be ordered"
+    );
 
     // Descending top-5 → 50,49,48,47,46.
     let desc = merge_orders(
@@ -317,7 +368,11 @@ fn datafusion_dialect_pushes_order_by() {
         r#"SELECT "mergeOrder" FROM items ORDER BY "mergeOrder" DESC NULLS LAST LIMIT 5"#,
         false,
     );
-    assert_eq!(desc, vec![50, 49, 48, 47, 46], "descending pushed sort must be ordered");
+    assert_eq!(
+        desc,
+        vec![50, 49, 48, 47, 46],
+        "descending pushed sort must be ordered"
+    );
 
     // Full ascending sort must return all 50 rows, strictly increasing.
     let all = merge_orders(
@@ -326,7 +381,10 @@ fn datafusion_dialect_pushes_order_by() {
         false,
     );
     assert_eq!(all.len(), 50);
-    assert!(all.windows(2).all(|w| w[0] < w[1]), "full sort must be strictly increasing");
+    assert!(
+        all.windows(2).all(|w| w[0] < w[1]),
+        "full sort must be strictly increasing"
+    );
 }
 
 /// Open a connection to the seeded emulator database.
@@ -398,8 +456,11 @@ fn struct_inference_knobs_decimal_and_epoch() {
         ("adbc.cosmos.decimal", "20,4"),
         ("adbc.cosmos.epoch_fields", "_ts:s"),
     ] {
-        stmt.set_option(OptionStatement::Other(k.into()), OptionValue::String(v.into()))
-            .expect("set option");
+        stmt.set_option(
+            OptionStatement::Other(k.into()),
+            OptionValue::String(v.into()),
+        )
+        .expect("set option");
     }
     stmt.set_sql_query("SELECT * FROM c").expect("set query");
 
@@ -457,15 +518,21 @@ fn struct_heterogeneous_field_as_string() {
         ("adbc.cosmos.output", "struct"),
         ("adbc.cosmos.heterogeneous", "string"),
     ] {
-        stmt.set_option(OptionStatement::Other(k.into()), OptionValue::String(v.into()))
-            .expect("set option");
+        stmt.set_option(
+            OptionStatement::Other(k.into()),
+            OptionValue::String(v.into()),
+        )
+        .expect("set option");
     }
     stmt.set_sql_query("SELECT * FROM c").expect("set query");
 
     let reader = stmt.execute().expect("execute");
     let schema = reader.schema();
     // The top-level conflicting `val` field widens to Utf8 (a naive decode would crash here).
-    assert_eq!(schema.field_with_name("val").unwrap().data_type(), &DataType::Utf8);
+    assert_eq!(
+        schema.field_with_name("val").unwrap().data_type(),
+        &DataType::Utf8
+    );
     // The *nested* conflict `meta.v` is normalized to Utf8 inside the struct.
     let DataType::Struct(meta) = schema.field_with_name("meta").unwrap().data_type() else {
         panic!("meta should be a Struct");
@@ -487,8 +554,11 @@ fn struct_heterogeneous_field_as_variant() {
         ("adbc.cosmos.output", "struct"),
         ("adbc.cosmos.heterogeneous", "variant"),
     ] {
-        stmt.set_option(OptionStatement::Other(k.into()), OptionValue::String(v.into()))
-            .expect("set option");
+        stmt.set_option(
+            OptionStatement::Other(k.into()),
+            OptionValue::String(v.into()),
+        )
+        .expect("set option");
     }
     stmt.set_sql_query("SELECT * FROM c").expect("set query");
 
@@ -497,7 +567,9 @@ fn struct_heterogeneous_field_as_variant() {
     // The conflicting `val` field is carried as a self-describing Variant column.
     let val = schema.field_with_name("val").unwrap();
     assert_eq!(
-        val.metadata().get("ARROW:extension:name").map(String::as_str),
+        val.metadata()
+            .get("ARROW:extension:name")
+            .map(String::as_str),
         Some("arrow.parquet.variant"),
     );
     let rows: usize = reader.map(|b| b.expect("batch").num_rows()).sum();
@@ -518,8 +590,11 @@ fn struct_inference_knobs_recurse_into_nested() {
         ("adbc.cosmos.decimal", "20,4"),
         ("adbc.cosmos.infer_temporal", "on"),
     ] {
-        stmt.set_option(OptionStatement::Other(k.into()), OptionValue::String(v.into()))
-            .expect("set option");
+        stmt.set_option(
+            OptionStatement::Other(k.into()),
+            OptionValue::String(v.into()),
+        )
+        .expect("set option");
     }
     stmt.set_sql_query("SELECT * FROM c").expect("set query");
 
@@ -530,7 +605,14 @@ fn struct_inference_knobs_recurse_into_nested() {
     let DataType::Struct(nested) = schema.field_with_name("nested").unwrap().data_type() else {
         panic!("nested should be a Struct");
     };
-    let field = |name: &str| nested.iter().find(|f| f.name() == name).unwrap().data_type().clone();
+    let field = |name: &str| {
+        nested
+            .iter()
+            .find(|f| f.name() == name)
+            .unwrap()
+            .data_type()
+            .clone()
+    };
     assert_eq!(field("ratio"), DataType::Decimal128(20, 4));
     assert_eq!(field("day"), DataType::Date32);
     assert_eq!(field("k"), DataType::Int64);
@@ -568,7 +650,10 @@ fn metadata_get_table_schema_infers_container() {
         .expect("get_table_schema");
     let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
     for expected in ["id", "pk", "mergeOrder", "name"] {
-        assert!(names.contains(&expected), "schema missing '{expected}' (got {names:?})");
+        assert!(
+            names.contains(&expected),
+            "schema missing '{expected}' (got {names:?})"
+        );
     }
 }
 
@@ -596,7 +681,67 @@ fn metadata_get_objects_lists_catalog_and_containers() {
             }
         }
     }
-    assert!(found_catalog, "get_objects did not list the 'spikedb' catalog");
+    assert!(
+        found_catalog,
+        "get_objects did not list the 'spikedb' catalog"
+    );
+}
+
+#[test]
+#[ignore = "requires the local Cosmos emulator (run cosmos-client's seed example first)"]
+fn bulk_append_conflict_reports_partial_row_count() {
+    let mut conn = open_connection();
+    let mut stmt = conn.new_statement().expect("new_statement");
+    let id = format!(
+        "adbc-bulk-{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let batch = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(StringArray::from(vec![id.as_str(), id.as_str()])) as _,
+        ),
+        ("pk", Arc::new(StringArray::from(vec!["bulk", "bulk"])) as _),
+    ])
+    .unwrap();
+
+    stmt.set_option(
+        OptionStatement::TargetTable,
+        OptionValue::String("items".into()),
+    )
+    .unwrap();
+    stmt.set_option(OptionStatement::IngestMode, IngestMode::Append.into())
+        .unwrap();
+    stmt.bind(batch).unwrap();
+    let error = stmt.execute_update().unwrap_err();
+    assert_eq!(error.status, Status::AlreadyExists);
+    assert_eq!(
+        error.details.as_ref().unwrap(),
+        &vec![
+            ("adbc.cosmos.rows_affected".to_string(), b"1".to_vec()),
+            ("adbc.cosmos.failed_row".to_string(), b"1".to_vec()),
+        ]
+    );
+
+    let mut query = conn.new_statement().expect("new_statement");
+    query
+        .set_option(
+            OptionStatement::Other("adbc.cosmos.container".into()),
+            OptionValue::String("items".into()),
+        )
+        .unwrap();
+    query
+        .set_sql_query(format!("SELECT * FROM c WHERE c.id = '{id}'"))
+        .unwrap();
+    let rows: usize = query
+        .execute()
+        .unwrap()
+        .map(|batch| batch.unwrap().num_rows())
+        .sum();
+    assert_eq!(rows, 1);
 }
 
 #[cfg(feature = "variant")]
@@ -636,7 +781,10 @@ fn native_variant_query_returns_variant() {
     let field = schema.field(0);
     assert_eq!(field.name(), "document");
     assert_eq!(
-        field.metadata().get("ARROW:extension:name").map(String::as_str),
+        field
+            .metadata()
+            .get("ARROW:extension:name")
+            .map(String::as_str),
         Some("arrow.parquet.variant"),
     );
 
